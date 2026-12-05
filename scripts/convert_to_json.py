@@ -22,6 +22,11 @@ from collections import defaultdict
 
 csv.field_size_limit(sys.maxsize)
 
+# CourtListener bulk CSVs are written by PostgreSQL COPY with ESCAPE '\\':
+# quotes inside a field appear as \" rather than "". Python's default csv
+# dialect misreads these, shifts columns and silently drops most rows.
+CSV_KW = dict(escapechar="\\")
+
 import polars as pl
 
 if "snakemake" in sys.modules:
@@ -75,14 +80,14 @@ print(f"  {len(citation_dict):,} cited opinions written")
 print("Loading courts...")
 courts_rows = []
 with open(courts_file, newline="", encoding="utf-8") as _f:
-    for row in csv.DictReader(_f):
+    for row in csv.DictReader(_f, **CSV_KW):
         courts_rows.append(row)
 court_id_to_name = {row["id"]: row["full_name"] for row in courts_rows}
 
 print("Loading clusters...")
 cluster_info = {}  # cluster_id -> {date, case_name, case_name_full, docket_id}
 with open(clusters_file, newline="", encoding="utf-8") as _f:
-    for row in csv.DictReader(_f):
+    for row in csv.DictReader(_f, **CSV_KW):
         cluster_info[row["id"]] = {
             "date": row.get("date_filed", ""),
             "case_name": row.get("case_name", ""),
@@ -92,16 +97,19 @@ with open(clusters_file, newline="", encoding="utf-8") as _f:
 print(f"  {len(cluster_info):,} clusters loaded")
 
 print("Loading dockets...")
-docket_court = {}  # docket_id -> court_id
+needed_dockets = {c["docket_id"] for c in cluster_info.values()}
+docket_court = {}  # docket_id -> court_id (only dockets used by clusters)
 with open(dockets_file, newline="", encoding="utf-8") as _f:
-    for row in csv.DictReader(_f):
-        docket_court[row["id"]] = row.get("court_id", "")
+    for row in csv.DictReader(_f, **CSV_KW):
+        if row["id"] in needed_dockets:
+            docket_court[row["id"]] = row.get("court_id", "")
+del needed_dockets
 print(f"  {len(docket_court):,} dockets loaded")
 
 print("Building info dict (streaming opinions)...")
 info_dict = {}
 with open(opinions_file, newline="", encoding="utf-8") as _f:
-    for row in csv.DictReader(_f):
+    for row in csv.DictReader(_f, **CSV_KW):
         op_id = row.get("id", "")
         cl_id = row.get("cluster_id", "")
         if not op_id.isdigit():
@@ -116,6 +124,18 @@ with open(opinions_file, newline="", encoding="utf-8") as _f:
             "case_name": c["case_name"],
             "case_name_full": c["case_name_full"],
         }
+# Sanity check: nearly every opinion in the citation map should have metadata.
+cited_or_citing = set(citation_dict)
+for v in citation_dict.values():
+    cited_or_citing.update(str(x) for x in v)
+coverage = sum(k in info_dict for k in cited_or_citing) / max(len(cited_or_citing), 1)
+print(f"  metadata coverage of citation-map opinions: {coverage:.2%}")
+if coverage < 0.5:
+    raise RuntimeError(
+        f"Only {coverage:.2%} of opinions in the citation map have metadata; "
+        "CSV parsing is likely broken."
+    )
+
 with open(out_info_dict, "w") as f:
     json.dump(info_dict, f)
 print(f"  {len(info_dict):,} opinions written")
