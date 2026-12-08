@@ -4,28 +4,27 @@
 # @Last Modified by:   Sadamori Kojaku
 # @Last Modified time: 2026-05-18
 """
-Convert CourtListener bulk CSV data to the three JSON files used by the
+Convert CourtListener bulk data to the three JSON files used by the
 caselaw preprocessing pipeline:
 
   - Legal_Citation_Dict.json   {cited_opinion_id: [citing_opinion_id, ...]}
   - Citation_Info_Dict.json    {opinion_id: {date, court, case_name, ...}}
   - court_hierarchy.json       [[supreme_name], [circuit_name, dist1, ...], ...]
 
-Uses polars with lazy evaluation + streaming so large files (opinions.csv has
-full HTML text) are never fully loaded into RAM.
+Inputs are the slim, standard-CSV tables written by extract_columns.py (only
+the columns used here), so everything fits in memory and polars can join it.
+
+Outside Snakemake, pass the nine paths in the order of the rule's inputs and
+outputs:
+
+    python convert_to_json.py citation_map opinions clusters dockets courts \
+        citations out_citation_dict out_info_dict out_court_hierarchy
 """
 # %%
 import csv
 import json
 import sys
 from collections import defaultdict
-
-csv.field_size_limit(sys.maxsize)
-
-# CourtListener bulk CSVs are written by PostgreSQL COPY with ESCAPE '\\':
-# quotes inside a field appear as \" rather than "". Python's default csv
-# dialect misreads these, shifts columns and silently drops most rows.
-CSV_KW = dict(escapechar="\\")
 
 import polars as pl
 
@@ -35,30 +34,35 @@ if "snakemake" in sys.modules:
     clusters_file = snakemake.input["clusters_file"]
     dockets_file = snakemake.input["dockets_file"]
     courts_file = snakemake.input["courts_file"]
+    citations_file = snakemake.input["citations_file"]
     out_citation_dict = snakemake.output["citation_dict"]
     out_info_dict = snakemake.output["info_dict"]
     out_court_hierarchy = snakemake.output["court_hierarchy"]
 else:
-    RAW = "raw"
-    citation_map_file = f"{RAW}/citation_map.csv"
-    opinions_file = f"{RAW}/opinions.csv"
-    clusters_file = f"{RAW}/opinion_clusters.csv"
-    dockets_file = f"{RAW}/dockets.csv"
-    courts_file = f"{RAW}/courts.csv"
-    out_citation_dict = "Legal_Citation_Dict.json"
-    out_info_dict = "Citation_Info_Dict.json"
-    out_court_hierarchy = "court_hierarchy.json"
+    (
+        citation_map_file,
+        opinions_file,
+        clusters_file,
+        dockets_file,
+        courts_file,
+        citations_file,
+        out_citation_dict,
+        out_info_dict,
+        out_court_hierarchy,
+    ) = sys.argv[1:10]
+
+
+def read_str_csv(path, columns):
+    """Read `columns` of a slim CSV with every column as a string."""
+    return pl.read_csv(path, columns=columns, infer_schema_length=0)
+
 
 # =============================================================================
 # 1. Legal_Citation_Dict.json
 #    {cited_opinion_id_str: [citing_opinion_id_int, ...]}
 # =============================================================================
 print("Building citation dict...")
-citation = pl.read_csv(
-    citation_map_file,
-    columns=["cited_opinion_id", "citing_opinion_id"],
-    infer_schema_length=0,
-)
+citation = read_str_csv(citation_map_file, ["cited_opinion_id", "citing_opinion_id"])
 citation_agg = citation.group_by("cited_opinion_id").agg(
     pl.col("citing_opinion_id").cast(pl.Int64, strict=False).drop_nulls()
 )
@@ -66,79 +70,125 @@ citation_dict = {
     row["cited_opinion_id"]: row["citing_opinion_id"]
     for row in citation_agg.to_dicts()
 }
+del citation, citation_agg
 with open(out_citation_dict, "w") as f:
     json.dump(citation_dict, f)
 print(f"  {len(citation_dict):,} cited opinions written")
 
 # =============================================================================
 # 2. Citation_Info_Dict.json
-#    {opinion_id_str: {date, court, case_name, case_name_full}}
+#    {opinion_id_str: {date, date_is_approximate, court, court_id, case_name,
+#                      case_name_full, cluster_id, cap_id, citations,
+#                      precedential_status}}
 #
-#    Join chain (all lazy + streamed):
+#    Join chain:
 #      opinions  →(cluster_id)→  opinion_clusters  →(docket_id)→  dockets  →(court_id)→  courts
+#                                opinion_clusters  →(cluster_id)→ citations (reporter cites)
+#
+#    cap_id is the Caselaw Access Project case id, the last number in
+#    filepath_json_harvard (law.free.cap.nys.25/843.4307136.json → 4307136);
+#    null for opinions that did not come from CAP.
 # =============================================================================
 print("Loading courts...")
-courts_rows = []
 with open(courts_file, newline="", encoding="utf-8") as _f:
-    for row in csv.DictReader(_f, **CSV_KW):
-        courts_rows.append(row)
+    courts_rows = list(csv.DictReader(_f))
 court_id_to_name = {row["id"]: row["full_name"] for row in courts_rows}
+courts = pl.DataFrame(
+    {"court_id": list(court_id_to_name), "court": list(court_id_to_name.values())}
+)
 
 print("Loading clusters...")
-cluster_info = {}  # cluster_id -> {date, case_name, case_name_full, docket_id}
-with open(clusters_file, newline="", encoding="utf-8") as _f:
-    for row in csv.DictReader(_f, **CSV_KW):
-        cluster_info[row["id"]] = {
-            "date": row.get("date_filed", ""),
-            "case_name": row.get("case_name", ""),
-            "case_name_full": row.get("case_name_full", ""),
-            "docket_id": row.get("docket_id", ""),
-        }
-print(f"  {len(cluster_info):,} clusters loaded")
+clusters = read_str_csv(
+    clusters_file,
+    [
+        "id",
+        "date_filed",
+        "date_filed_is_approximate",
+        "case_name",
+        "case_name_full",
+        "precedential_status",
+        "filepath_json_harvard",
+        "docket_id",
+    ],
+).rename({"id": "cluster_id"})
+print(f"  {clusters.height:,} clusters loaded")
 
 print("Loading dockets...")
-needed_dockets = {c["docket_id"] for c in cluster_info.values()}
-docket_court = {}  # docket_id -> court_id (only dockets used by clusters)
-with open(dockets_file, newline="", encoding="utf-8") as _f:
-    for row in csv.DictReader(_f, **CSV_KW):
-        if row["id"] in needed_dockets:
-            docket_court[row["id"]] = row.get("court_id", "")
-del needed_dockets
-print(f"  {len(docket_court):,} dockets loaded")
+dockets = (
+    pl.scan_csv(dockets_file, infer_schema_length=0)
+    .select(pl.col("id").alias("docket_id"), "court_id")
+    .join(clusters.lazy().select("docket_id").unique(), on="docket_id", how="semi")
+    .collect()
+)
+print(f"  {dockets.height:,} dockets loaded")
 
-print("Building info dict (streaming opinions)...")
-info_dict = {}
-with open(opinions_file, newline="", encoding="utf-8") as _f:
-    for row in csv.DictReader(_f, **CSV_KW):
-        op_id = row.get("id", "")
-        cl_id = row.get("cluster_id", "")
-        if not op_id.isdigit():
-            continue
-        c = cluster_info.get(cl_id)
-        if c is None:
-            continue
-        court = court_id_to_name.get(docket_court.get(c["docket_id"], ""), "")
-        info_dict[op_id] = {
-            "date": c["date"],
-            "court": court,
-            "case_name": c["case_name"],
-            "case_name_full": c["case_name_full"],
-        }
+print("Loading reporter citations...")
+citations = (
+    read_str_csv(citations_file, ["cluster_id", "volume", "reporter", "page", "type"])
+    .with_columns(pl.col("type").cast(pl.Int64, strict=False))
+    .sort("cluster_id", "type", "reporter", "volume", "page")
+    .group_by("cluster_id", maintain_order=True)
+    .agg(
+        pl.concat_str("volume", "reporter", "page", separator=" ")
+        .str.join("; ")
+        .alias("citations")
+    )
+)
+print(f"  {citations.height:,} clusters with reporter citations")
+
+print("Joining opinions to metadata...")
+info = (
+    read_str_csv(opinions_file, ["id", "cluster_id"])
+    .filter(pl.col("id").str.contains(r"^\d+$"))
+    .join(clusters, on="cluster_id", how="inner")
+    .join(dockets, on="docket_id", how="left")
+    .join(courts, on="court_id", how="left")
+    .join(citations, on="cluster_id", how="left")
+    .select(
+        "id",
+        pl.col("date_filed").alias("date"),
+        (pl.col("date_filed_is_approximate") == "t").alias("date_is_approximate"),
+        pl.col("court").fill_null(""),
+        pl.col("court_id").fill_null(""),
+        "case_name",
+        "case_name_full",
+        pl.col("cluster_id").cast(pl.Int64),
+        pl.col("filepath_json_harvard")
+        .str.extract(r"\.(\d+)\.json$", 1)
+        .cast(pl.Int64)
+        .alias("cap_id"),
+        "citations",
+        "precedential_status",
+    )
+)
+del clusters, dockets, citations
+
 # Sanity check: nearly every opinion in the citation map should have metadata.
+info_ids = set(info["id"])
 cited_or_citing = set(citation_dict)
 for v in citation_dict.values():
     cited_or_citing.update(str(x) for x in v)
-coverage = sum(k in info_dict for k in cited_or_citing) / max(len(cited_or_citing), 1)
+coverage = sum(k in info_ids for k in cited_or_citing) / max(len(cited_or_citing), 1)
 print(f"  metadata coverage of citation-map opinions: {coverage:.2%}")
 if coverage < 0.5:
     raise RuntimeError(
         f"Only {coverage:.2%} of opinions in the citation map have metadata; "
         "CSV parsing is likely broken."
     )
+del info_ids, cited_or_citing, citation_dict
 
+# Stream the dict out row by row instead of materializing it in RAM.
 with open(out_info_dict, "w") as f:
-    json.dump(info_dict, f)
-print(f"  {len(info_dict):,} opinions written")
+    f.write("{")
+    first = True
+    for batch in info.iter_slices(100_000):
+        for row in batch.iter_rows(named=True):
+            op_id = row.pop("id")
+            f.write(("" if first else ",") + json.dumps(op_id) + ":" + json.dumps(row))
+            first = False
+    f.write("}")
+print(f"  {info.height:,} opinions written")
+del info
 
 # =============================================================================
 # 3. court_hierarchy.json

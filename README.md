@@ -2,7 +2,7 @@
 
 Snakemake pipeline that downloads [CourtListener](https://www.courtlistener.com/) bulk data from S3 and preprocesses it into structured tables for citation network analysis.
 
-No PostgreSQL required — the pipeline downloads CSV snapshots and converts them to JSON, then builds the final outputs.
+No PostgreSQL required — the pipeline streams CSV snapshots, keeps only the columns it uses, converts them to JSON, then builds the final outputs.
 
 ## Outputs
 
@@ -13,7 +13,7 @@ The pipeline produces two sets of outputs:
 
 | File | Description |
 |------|-------------|
-| `paper_table.csv` | Case metadata (paper_id, opinion_id, date, year, venue, venueType, case_name, ...) |
+| `paper_table.csv` | Case metadata, one row per opinion (see below) |
 | `citation_net.npz` | Citation network (scipy sparse CSR matrix); `net[i,j]=1` means case i cites case j |
 | `court_table.csv` | Court hierarchy (venue, parent, venueType: Supreme/Appeals/District) |
 | `category_table.csv` | Category labels derived from court hierarchy |
@@ -21,38 +21,42 @@ The pipeline produces two sets of outputs:
 
 In the **filtered** output, all IDs are re-mapped to contiguous ranges starting from 0.
 
-## Dataset statistics (2026-03-31 snapshot)
+### `paper_table.csv` columns
+
+| Column | Description |
+|--------|-------------|
+| `paper_id` | Row/column index in `citation_net.npz` |
+| `opinion_id` | CourtListener opinion id |
+| `cluster_id` | CourtListener opinion cluster (a case; majority, dissents, etc. share one) |
+| `cap_id` | Caselaw Access Project case id, parsed from the cluster's `filepath_json_harvard`; empty for opinions not from CAP |
+| `date`, `year`, `frac_year` | Date filed |
+| `date_is_approximate` | CourtListener's `date_filed_is_approximate` flag |
+| `venue`, `court_id` | Court full name and CourtListener court id |
+| `venueType`, `parent` | Supreme/Appeals/District and parent court (federal courts only) |
+| `case_name`, `case_name_full` | Short and full case names |
+| `citations` | Reporter citations, e.g. `74 S. Ct. 686; 347 U.S. 483` |
+| `precedential_status` | Published, Unpublished, ... |
+
+Opinions that appear in the citation map but have no metadata keep their row with empty metadata.
+
+## Dataset statistics (2026-09-30 snapshot)
 
 | | Unfiltered | Filtered (LCC) |
 |-|-----------|----------------|
-| Opinions (nodes) | 8,156,126 | 7,957,415 |
-| Citations (edges) | — | 76,926,358 |
-| Fraction retained | — | 97.6% |
+| Opinions (nodes) | 10,905,574 | 8,095,643 |
+| Citations (edges) | 78,404,647 | 78,370,927 |
+
+The unfiltered network includes 2,756,274 opinions that neither cite nor are cited; 99.3% of the other 8,149,300 are in the LCC. In the LCC, 67% of opinions have a `cap_id` and 77% have reporter `citations`.
 
 ## Requirements
 
-### Disk space
+### Disk space and network
 
-The raw download is large. Make sure `raw_dir` has at least **400 GB** of free space:
-
-| File | Approximate size |
-|------|-----------------|
-| `opinions-*.csv` | ~324 GB |
-| `dockets-*.csv` | ~28 GB |
-| `opinion-clusters-*.csv` | ~12 GB |
-| `citation-map-*.csv` | ~2.6 GB |
-| `courts-*.csv` | ~1 MB |
-
-Processed outputs (JSON + final tables) add another ~50 GB.
+The pipeline transfers about 63 GB of compressed CSVs (the opinions table alone is ~55 GB compressed, ~324 GB uncompressed, because it carries full opinion text). Each table is decompressed on the fly and only the needed columns are written (`scripts/extract_columns.py`), so the uncompressed tables never touch the disk.
 
 ### Software
 
-```bash
-pip install numpy scipy pandas polars networkx ujson tqdm snakemake
-pip install awscli   # for downloading from S3
-```
-
-Python 3.10+ recommended.
+[uv](https://docs.astral.sh/uv/), `curl`, and `bzcat`. `uv sync` installs the Python dependencies; run commands with `uv run`.
 
 ## Setup
 
@@ -61,47 +65,45 @@ Python 3.10+ recommended.
 Edit `config.yaml`:
 
 ```yaml
-raw_dir: "/path/to/raw/caselaw"        # where to download CourtListener CSVs (~400 GB free space needed)
-json_dir: "/path/to/raw/caselaw/json"  # where to write converted JSON files
-output_dir: "/path/to/output/preprocessed"
+raw_dir: "data/raw"                 # slimmed CourtListener CSVs
+json_dir: "data/json"               # converted JSON files
+output_dir: "data/preprocessed"     # final outputs
 
-bulk_data_date: "2026-03-31"           # snapshot date (see below)
+bulk_data_date: "2026-09-30"        # snapshot date (see below)
 ```
 
 ### 2. Choose a snapshot date
 
 CourtListener releases quarterly bulk snapshots. To list available dates:
 
-```bash
-aws s3 ls s3://com-courtlistener-storage/bulk-data/ --no-sign-request | grep "citation-map"
-```
-
-Set `bulk_data_date` in `config.yaml` to a date that appears in that listing (e.g. `2026-03-31`).
+Browse <https://com-courtlistener-storage.s3-us-west-2.amazonaws.com/list.html?prefix=bulk-data/> (or `aws s3 ls s3://com-courtlistener-storage/bulk-data/ --no-sign-request | grep citation-map`) and set `bulk_data_date` in `config.yaml` to a date that appears there.
 
 ## Usage
 
 ```bash
+uv sync
+
 # Dry run
-snakemake -n
+uv run snakemake -n
 
 # Run full pipeline (uses all available cores)
-snakemake --cores all
+uv run snakemake --cores all
 
-# Download CSVs only
-snakemake download
+# Download (slimmed) CSVs only
+uv run snakemake --cores all download
 
-# Convert CSVs to JSON only (after download)
-snakemake convert_to_json
+# Tests (runs the pipeline on a tiny fixture, no download)
+uv run pytest
 ```
 
-The `convert_to_json` step streams through all CSV files and takes roughly 1–2 hours depending on disk speed.
+The download step is limited by decompressing the opinions table and takes on the order of an hour.
 
 ## Pipeline
 
 ```
 S3 (com-courtlistener-storage)
-  → download_csv           Download citation-map, opinions, opinion-clusters,
-                           dockets, courts, court-appeals-to  (.csv.bz2 → .csv)
+  → download_csv           Stream citation-map, opinions, opinion-clusters, dockets,
+                           courts, citations (.csv.bz2 → *.slim.csv, needed columns only)
   → convert_to_json        Convert CSVs to three JSON files:
                              Legal_Citation_Dict.json
                              Citation_Info_Dict.json
@@ -120,7 +122,9 @@ S3 (com-courtlistener-storage)
 
 **`Citation_Info_Dict.json`**
 ```json
-{"opinion_id": {"date": "YYYY-MM-DD", "court": "Court Name", "case_name": "...", "case_name_full": "..."}, ...}
+{"opinion_id": {"date": "YYYY-MM-DD", "date_is_approximate": false, "court": "Court Name", "court_id": "scotus",
+                "case_name": "...", "case_name_full": "...", "cluster_id": 123, "cap_id": 456,
+                "citations": "347 U.S. 483", "precedential_status": "Published"}, ...}
 ```
 
 **`court_hierarchy.json`**

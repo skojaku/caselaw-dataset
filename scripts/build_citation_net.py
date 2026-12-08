@@ -86,6 +86,10 @@ del node_data
 _node_table["opinion"] = _node_table["opinion"].astype(int)
 node_table = pd.merge(node_table, _node_table, on="opinion", how="left")
 del _node_table
+# Keep id columns integer (not float) where some nodes lack metadata.
+for col in ["cluster_id", "cap_id"]:
+    if col in node_table:
+        node_table[col] = node_table[col].astype("Int64")
 node_table["date"] = pd.to_datetime(
     node_table["date"], errors="coerce"
 )  # fixes some timestamp bugs
