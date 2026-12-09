@@ -37,7 +37,9 @@ else:
 # %%
 # Load
 net = sparse.load_npz(net_file)
-paper_table = pd.read_csv(paper_table_file)
+paper_table = pd.read_csv(
+    paper_table_file, dtype={"cluster_id": "Int64", "cap_id": "Int64"}
+)
 paper_category_table = pd.read_csv(paper_category_table_file)
 category_table = pd.read_csv(category_table_file)
 court_table = pd.read_csv(court_table_file)

@@ -1,8 +1,9 @@
 """
 Caselaw Dataset Pipeline
 
-Downloads CourtListener bulk CSV data from S3 and preprocesses it into
-structured tables (cases, judges, citations, court categories).
+Streams CourtListener bulk CSV data from S3, keeping only the columns the
+pipeline uses, and preprocesses it into structured tables (cases, citations,
+court categories).
 
 Two output directories:
   - preprocessed_unfiltered/: all cases
@@ -11,10 +12,11 @@ Two output directories:
 Usage:
     snakemake --cores all     # Run full pipeline
     snakemake -n              # Dry run
-    snakemake download        # Download CSVs only
+    snakemake download        # Download (slimmed) CSVs only
     snakemake convert_to_json # Convert CSVs to JSON only
 """
 
+import sys
 from os.path import join as j
 
 configfile: "config.yaml"
@@ -33,17 +35,44 @@ UNFILTERED_DIR = OUTPUT_DIR + "_unfiltered"
 # =============================================================================
 
 DATE = config.get("bulk_data_date", "2026-03-31")
-S3_BASE = "s3://com-courtlistener-storage/bulk-data"
+S3_BASE = "https://com-courtlistener-storage.s3-us-west-2.amazonaws.com/bulk-data"
 
 # =============================================================================
-# Raw CSV inputs (downloaded from S3)
+# Raw CSV inputs (streamed from S3, slimmed to these columns)
+#
+# The full opinions table is ~324 GB because it carries opinion text; only
+# its id -> cluster_id map is needed, so nothing large is ever written.
 # =============================================================================
 
-CITATION_MAP_CSV = j(RAW_DIR, f"citation-map-{DATE}.csv")
-OPINIONS_CSV = j(RAW_DIR, f"opinions-{DATE}.csv")
-CLUSTERS_CSV = j(RAW_DIR, f"opinion-clusters-{DATE}.csv")
-DOCKETS_CSV = j(RAW_DIR, f"dockets-{DATE}.csv")
-COURTS_CSV = j(RAW_DIR, f"courts-{DATE}.csv")
+COLUMNS = {
+    "citation-map": ["cited_opinion_id", "citing_opinion_id"],
+    "opinions": ["id", "cluster_id"],
+    "opinion-clusters": [
+        "id",
+        "date_filed",
+        "date_filed_is_approximate",
+        "case_name",
+        "case_name_full",
+        "precedential_status",
+        "filepath_json_harvard",
+        "docket_id",
+    ],
+    "dockets": ["id", "court_id"],
+    "courts": ["id", "full_name", "in_use", "jurisdiction"],
+    "citations": ["cluster_id", "volume", "reporter", "page", "type"],
+}
+
+
+def slim_csv(table):
+    return j(RAW_DIR, f"{table}-{DATE}.slim.csv")
+
+
+CITATION_MAP_CSV = slim_csv("citation-map")
+OPINIONS_CSV = slim_csv("opinions")
+CLUSTERS_CSV = slim_csv("opinion-clusters")
+DOCKETS_CSV = slim_csv("dockets")
+COURTS_CSV = slim_csv("courts")
+CITATIONS_CSV = slim_csv("citations")
 
 # =============================================================================
 # Converted JSON files (input to the build pipeline)
@@ -93,26 +122,22 @@ rule all:
 rule download:
     """Download all required CourtListener bulk CSVs from S3."""
     input:
-        CITATION_MAP_CSV,
-        OPINIONS_CSV,
-        CLUSTERS_CSV,
-        DOCKETS_CSV,
-        COURTS_CSV,
-
-
-def s3_download(wildcards):
-    """Return the S3 path for a given local CSV filename."""
-    filename = wildcards.filename
-    return f"{S3_BASE}/{filename}.bz2"
+        [slim_csv(t) for t in COLUMNS],
 
 
 rule download_csv:
+    """Stream one bulk CSV from S3 and keep only the columns in COLUMNS."""
     output:
-        j(RAW_DIR, "{filename}.csv"),
+        j(RAW_DIR, "{table}-" + DATE + ".slim.csv"),
+    wildcard_constraints:
+        table="|".join(COLUMNS),
     params:
-        s3_path = lambda wc: f"{S3_BASE}/{wc.filename}.csv.bz2",
+        url=lambda wc: f"{S3_BASE}/{wc.table}-{DATE}.csv.bz2",
+        columns=lambda wc: " ".join(COLUMNS[wc.table]),
+        python=sys.executable,
     shell:
-        "aws s3 cp '{params.s3_path}' - --no-sign-request | bzcat > '{output}'"
+        "curl -sSf --retry 3 '{params.url}' | bzcat"
+        " | '{params.python}' scripts/extract_columns.py {params.columns} > '{output}'"
 
 
 # -----------------------------------------------------------------------------
@@ -127,6 +152,7 @@ rule convert_to_json:
         clusters_file = CLUSTERS_CSV,
         dockets_file = DOCKETS_CSV,
         courts_file = COURTS_CSV,
+        citations_file = CITATIONS_CSV,
     output:
         citation_dict = CITATION_DICT_JSON,
         info_dict = INFO_DICT_JSON,
