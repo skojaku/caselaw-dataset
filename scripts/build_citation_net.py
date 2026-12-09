@@ -2,12 +2,10 @@
 import gzip
 import sys
 
-import networkx as nx
 import numpy as np
 import pandas as pd
 import ujson
 from scipy import sparse
-from tqdm import tqdm
 
 if "snakemake" in sys.modules:
     # Input
@@ -38,28 +36,45 @@ with open(court_data_file, "r") as f:
 with open(link_data_file, "r") as f:
     edge_data = ujson.load(f)
 
-edges = []
-for cited, citing in tqdm(edge_data.items()):
-    df = pd.DataFrame({"cited": int(cited), "citing": citing})
-    edges.append(df)
-edge_table = pd.concat(edges)
+# One DataFrame per cited opinion costs minutes and gigabytes at 77M edges;
+# build the two columns with numpy instead.
+citing_lists = list(edge_data.values())
+edge_table = pd.DataFrame(
+    {
+        "cited": np.repeat(
+            np.array(list(edge_data.keys()), dtype=np.int64),
+            [len(c) for c in citing_lists],
+        ),
+        "citing": np.fromiter(
+            (x for c in citing_lists for x in c),
+            dtype=np.int64,
+            count=sum(len(c) for c in citing_lists),
+        ),
+    }
+)
+del edge_data, citing_lists
 
 # %%
 #
 # Preprocess
 #
-# Find all opinion ids in the data
-opinion_set = set(np.array(list(node_data.keys())).astype(int))
-opinion_set = opinion_set.union(set(edge_table.values.reshape(-1)))
-opinion_set = np.array(list(opinion_set))
+# Find all opinion ids in the data (sorted, so paper_id follows opinion id)
+opinion_set = np.unique(
+    np.concatenate(
+        [
+            np.array(list(node_data.keys()), dtype=np.int64),
+            edge_table["cited"].values,
+            edge_table["citing"].values,
+        ]
+    )
+)
 
 #
 # Construct the node table
 #
 # Assign unique consequtive ids starting from 0
-opinion2id = dict(zip(opinion_set, np.arange(len(opinion_set))))
 node_table = pd.DataFrame({"opinion": opinion_set})
-node_table["paper_id"] = node_table["opinion"].map(opinion2id)
+node_table["paper_id"] = np.arange(len(opinion_set))
 
 # append the metadata to the node_table
 _node_table = (
@@ -67,8 +82,10 @@ _node_table = (
     .reset_index()
     .rename(columns={"index": "opinion"})
 )
+del node_data
 _node_table["opinion"] = _node_table["opinion"].astype(int)
 node_table = pd.merge(node_table, _node_table, on="opinion", how="left")
+del _node_table
 node_table["date"] = pd.to_datetime(
     node_table["date"], errors="coerce"
 )  # fixes some timestamp bugs
@@ -80,10 +97,10 @@ node_table["frac_year"] = (node_table["date"].dt.month - 1) / 12 + node_table[
 # %%
 # Construct citation net
 #
-edge_table["citing"] = edge_table["citing"].map(opinion2id)
-edge_table["cited"] = edge_table["cited"].map(opinion2id)
+edge_table["citing"] = np.searchsorted(opinion_set, edge_table["citing"].values)
+edge_table["cited"] = np.searchsorted(opinion_set, edge_table["cited"].values)
 
-N = len(opinion2id)
+N = len(opinion_set)
 net = sparse.csr_matrix(
     (
         np.ones(edge_table.shape[0]),
